@@ -1,6 +1,7 @@
 use std::{
+    eprintln,
+    io::Error,
     net::{IpAddr, Ipv4Addr},
-    process::Command,
     result::Result,
     sync::Arc,
 };
@@ -9,33 +10,28 @@ use tokio::{
     net::UdpSocket,
     task::{spawn, spawn_blocking, JoinHandle},
 };
-use vpn_core::packet::{parse_data, PacketFormat, Protocol};
+use vpn_core::{net_config::set_adapter_ip, packet::{PacketFormat, Protocol, parse_data}};
 use vpn_errors::{network::NetworkError, packet::PacketError, tun::TunError};
 use wintun::{load, Adapter, Packet, Session};
+
+const STANDARD_TUN_NAME: &str = "MyTun";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     // TUN interface config
     let wintun = unsafe { load() }.map_err(|_| TunError::DllNotFound)?;
-    let wintun_adapter: Arc<Adapter> = Adapter::create(&wintun, "MyTun", "WireGuard", None)
-        .map_err(|e| TunError::AdapterCreationFailed {
-            name: "MyTun".to_string(),
-            reason: e.to_string(),
+    let wintun_adapter: Arc<Adapter> =
+        Adapter::create(&wintun, STANDARD_TUN_NAME, "WireGuard", None).map_err(|e| {
+            TunError::AdapterCreationFailed {
+                name: STANDARD_TUN_NAME.to_string(),
+                reason: e.to_string(),
+            }
         })?;
 
-    // Wintun IP config
-    let _output: Result<std::process::Output, std::io::Error> = Command::new("netsh")
-        .args([
-            "interface",
-            "ip",
-            "set",
-            "address",
-            "MyTun",
-            "static",
-            "10.0.0.9",
-            "255.255.255.0",
-        ])
-        .output();
+    let adapter_identifier: &str = &wintun_adapter.get_name()?;
+    let ip_addr: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 9);
+    let mask: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
+    set_adapter_ip(adapter_identifier, ip_addr, mask)?;
 
     let session: Session = wintun_adapter
         .start_session(wintun::MAX_RING_CAPACITY)
@@ -46,7 +42,7 @@ async fn main() -> anyhow::Result<()> {
     let socket: UdpSocket =
         UdpSocket::bind("0.0.0.0:8080")
             .await
-            .map_err(|e| NetworkError::BindFailed {
+            .map_err(|e: Error| NetworkError::BindFailed {
                 addr: IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)),
                 source: e,
             })?;
@@ -88,10 +84,14 @@ async fn tun_to_udp(wintun_session: Arc<Session>, socket: Arc<UdpSocket>) -> any
         let ans: Result<PacketFormat, PacketError> = parse_data(data);
         match ans {
             Ok(packet_format) => {
-                let len: usize = socket
-                    .send(data)
-                    .await
-                    .map_err(|_| NetworkError::SendFailed)?;
+                let len: usize = match socket.send(data).await {
+                    Ok(len) => len,
+                    Err(e) => {
+                        eprintln!("{:#}", anyhow::Error::from(NetworkError::SendFailed(e)));
+                        continue;
+                    }
+                };
+
                 let origin_ip: IpAddr = packet_format.ip_origin;
                 let destin_ip: IpAddr = packet_format.ip_destination;
                 let protocol: Protocol = packet_format.protocol;
@@ -110,17 +110,22 @@ async fn tun_to_udp(wintun_session: Arc<Session>, socket: Arc<UdpSocket>) -> any
 
 // Receives the server response and converts it into a TUN package - task b
 async fn udp_to_tun(wintun_session: Arc<Session>, socket: Arc<UdpSocket>) -> anyhow::Result<()> {
+    let mut buf: [u8; 1504] = [0; 1504];
     loop {
-        let mut buf: [u8; 1504] = [0; 1504];
-        let res: usize = socket
-            .recv(&mut buf)
-            .await
-            .map_err(|_| NetworkError::ReceiveTimeout)?;
+        let res: usize = match socket.recv(&mut buf).await {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("{:#}", anyhow::Error::from(NetworkError::ReceiveFailed(e)));
+                continue;
+            }
+        };
+
         let size: u16 = u16::try_from(res).map_err(|_| PacketError::BufferProb(res))?;
-        let temp: Result<Packet, wintun::Error> = wintun_session.allocate_send_packet(size);
-        let mut packet_out: Packet = temp.map_err(|_| TunError::PacketAllocationFailed())?;
-        let packat_bytes: &mut [u8] = packet_out.bytes_mut();
-        packat_bytes.copy_from_slice(&buf[..res]);
-        wintun_session.send_packet(packet_out);
+        let mut packet: Packet = wintun_session
+            .allocate_send_packet(size)
+            .map_err(|_| TunError::PacketAllocationFailed)?;
+
+        packet.bytes_mut().copy_from_slice(&buf[..res]);
+        wintun_session.send_packet(packet);
     }
 }

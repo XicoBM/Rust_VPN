@@ -14,8 +14,8 @@ pub enum TunError {
     #[error("Failed to alocate exit packet")]
     PacketAllocationFailed,
 
-    #[error("Failed to config IP address of '{adapter}': {reason}")]
-    IpConfigFailed { adapter: String, reason: String },
+    #[error("Failed to config IP address of '{adapter}': {motive}")]
+    IpConfigFailed { adapter: String, motive: String },
 
     #[error("Session interrupted abruptly")]
     SessionClosed,

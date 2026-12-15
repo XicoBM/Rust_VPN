@@ -22,40 +22,41 @@ pub enum Protocol {
     Unknown(u8),
 }
 
-const MINIMUM_PACKET_SIZE: usize = 20;
+const MINIMUM_PACKET_SIZE_V4: usize = 20;
+const MINIMUM_PACKET_SIZE_V6: usize = 40;
 
 pub fn parse_data(data: &[u8]) -> Result<PacketFormat, PacketError> {
-    if data.len() < 20 {
-        return Err(PacketError::TooShort(data.len(), MINIMUM_PACKET_SIZE));
+    if data.is_empty() {
+        return Err(PacketError::EmptyPacket);
     }
 
-    let ip_version: u8 = (data[0] >> 4) & 0xF;
+    let ip_version: u8 = data[0] >> 4;
     let origin_ip: IpAddr;
     let destin_ip: IpAddr;
     let protocol: Protocol;
 
-    if ip_version == 4 {
-        origin_ip = IpAddr::from(
-            <[u8; 4]>::try_from(&data[12..16])
-                .unwrap(),
-        );
-        destin_ip = IpAddr::from(
-            <[u8; 4]>::try_from(&data[16..20])
-                .unwrap(),
-        );
-        protocol = parse_protocol(data[9]);
-    } else if ip_version == 6 {
-        origin_ip = IpAddr::from(
-            <[u8; 16]>::try_from(&data[8..24])
-                .unwrap(),
-        );
-        destin_ip = IpAddr::from(
-            <[u8; 16]>::try_from(&data[24..40])
-                .unwrap(),
-        );
-        protocol = parse_protocol(data[6]);
-    } else {
-        return Err(PacketError::UnknownIpVersion(ip_version));
+    match ip_version {
+        4 => {
+            if data.len() < MINIMUM_PACKET_SIZE_V4 {
+                return Err(PacketError::TooShort(data.len(), MINIMUM_PACKET_SIZE_V4));
+            }
+
+            origin_ip = IpAddr::from(<[u8; 4]>::try_from(&data[12..16]).unwrap());
+            destin_ip = IpAddr::from(<[u8; 4]>::try_from(&data[16..20]).unwrap());
+            protocol = parse_protocol(data[9]);
+        }
+        6 => {
+            if data.len() < MINIMUM_PACKET_SIZE_V6 {
+                return Err(PacketError::TooShort(data.len(), MINIMUM_PACKET_SIZE_V6));
+            }
+
+            origin_ip = IpAddr::from(<[u8; 16]>::try_from(&data[8..24]).unwrap());
+            destin_ip = IpAddr::from(<[u8; 16]>::try_from(&data[24..40]).unwrap());
+            protocol = parse_protocol(data[6]);
+        }
+        _ => {
+            return Err(PacketError::UnknownIpVersion(ip_version));
+        }
     }
 
     return Ok(PacketFormat {

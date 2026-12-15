@@ -1,6 +1,6 @@
 use std::{
+    eprintln,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    process::Command,
     result::Result,
     sync::{Arc, Mutex},
 };
@@ -9,34 +9,30 @@ use tokio::{
     net::UdpSocket,
     task::{spawn, spawn_blocking, JoinHandle},
 };
-use vpn_core::packet::{parse_data, PacketFormat, Protocol};
+use vpn_core::{
+    net_config::set_adapter_ip,
+    packet::{parse_data, PacketFormat, Protocol},
+};
 use vpn_errors::{network::NetworkError, packet::PacketError, tun::TunError};
 use wintun::{load, Adapter, Packet, Session};
 
 const INITIAL_IP_VALUE: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 0);
+const STANDARD_TUN_NAME: &str = "OtherTun";
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let wintun = unsafe { load() }.map_err(|_| TunError::DllNotFound)?;
-    let wintun_adapter: Arc<Adapter> = Adapter::create(&wintun, "OtherTun", "WireGuard", None)
+    // It should be possible to allow for input config by user (config standard values)
+    let wintun_adapter: Arc<Adapter> = Adapter::create(&wintun, STANDARD_TUN_NAME, "WireGuard", None)
         .map_err(|e| TunError::AdapterCreationFailed {
-            name: "MyTun".to_string(),
+            name: String::from(STANDARD_TUN_NAME),
             reason: e.to_string(),
         })?;
 
-    // Wintun IP config
-    let _output: Result<std::process::Output, std::io::Error> = Command::new("netsh")
-        .args([
-            "interface",
-            "ip",
-            "set",
-            "address",
-            "OtherTun",
-            "static",
-            "10.0.0.10",
-            "255.255.255.0",
-        ])
-        .output();
+    let adapter_identifier: &str = &wintun_adapter.get_name()?;
+    let ip_addr: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 10);
+    let mask: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 0);
+    set_adapter_ip(adapter_identifier, ip_addr, mask)?;
 
     let session: Session = wintun_adapter
         .start_session(wintun::MAX_RING_CAPACITY)
@@ -82,19 +78,22 @@ async fn udp_to_tun(
 ) -> anyhow::Result<()> {
     loop {
         let mut buf: [u8; 1504] = [0; 1504];
-        let res: (usize, SocketAddr) = socket
-            .recv_from(&mut buf)
-            .await
-            .map_err(|_| NetworkError::ReceiveTimeout)?;
+
+        let res: (usize, SocketAddr) = match socket.recv_from(&mut buf).await {
+            Ok(res) => res,
+            Err(e) => {
+                eprintln!("{:#}", anyhow::Error::from(NetworkError::ReceiveFailed(e)));
+                continue;
+            }
+        };
+
         let size: u16 = u16::try_from(res.0).map_err(|_| PacketError::BufferProb(res.0))?;
-
         update_addr(&client_addr, res.1);
+        let mut packet_out: Packet = wintun_session
+            .allocate_send_packet(size)
+            .map_err(|_| TunError::PacketAllocationFailed)?;
 
-        let temp: Result<Packet, wintun::Error> = wintun_session.allocate_send_packet(size);
-        let mut packet_out: Packet = temp.map_err(|_| TunError::PacketAllocationFailed)?;
-        let packet_bytes: &mut [u8] = packet_out.bytes_mut();
-
-        packet_bytes.copy_from_slice(&buf[..res.0]);
+        packet_out.bytes_mut().copy_from_slice(&buf[..res.0]);
         wintun_session.send_packet(packet_out);
     }
 }
@@ -128,7 +127,7 @@ async fn tun_to_udp(
                 let len: usize = socket
                     .send_to(data, addr)
                     .await
-                    .map_err(|_| NetworkError::SendFailed)?;
+                    .map_err(|e| NetworkError::SendFailed(e))?;
                 let origin_ip: IpAddr = packet_format.ip_origin;
                 let destin_ip: IpAddr = packet_format.ip_destination;
                 let protocol: Protocol = packet_format.protocol;

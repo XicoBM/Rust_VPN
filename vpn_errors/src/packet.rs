@@ -2,6 +2,9 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum PacketError {
+    #[error("Packet empty: no bytes were found")]
+    EmptyPacket,
+
     #[error("Packet too short: {0} bytes, the minimum requirement is: {1} bytes")]
     TooShort(usize, usize),
 
